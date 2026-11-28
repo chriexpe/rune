@@ -86,10 +86,12 @@ fn trim(slot: &Arc<StreamSlot>, queue: &mut VecDeque<AnimCmd>) {
     }
 }
 
-/// Runs one command as the worker loop does; returns whether it woke anyone.
+/// Runs one command as the worker loop does (other commands left in `queue` wait behind it);
+/// returns whether it woke anyone.
 fn step(worker: &mut Worker, queue: &mut VecDeque<AnimCmd>) -> bool {
     let cmd = queue.pop_front().expect("a queued command");
-    let handled = worker.handle(cmd, rune_core::time::now());
+    let others_waiting = !queue.is_empty();
+    let handled = worker.handle(cmd, rune_core::time::now(), &|| others_waiting);
     if let Some(slot) = handled.requeue {
         queue.push_back(AnimCmd::Decode(slot));
     }
@@ -196,21 +198,35 @@ fn a_failure_records_its_frame_and_wakes_nobody() {
 }
 
 #[test]
-fn a_turn_decodes_a_few_frames_then_yields_the_worker() {
+fn a_turn_alone_goes_straight_to_its_frame() {
     let animation = slot(gif(16, 30), 16, 30);
     let mut worker = Worker::default();
     let mut queue = VecDeque::new();
     ask(&animation, &mut queue, 20, None);
-    step(&mut worker, &mut queue);
-    assert_eq!(worker.decoders[&animation.id].live.next_pos, MAX_SKIPS_PER_TURN);
-    assert_eq!(queue.len(), 1, "it goes to the back of the queue");
-    let rest = run(&mut worker, &mut queue);
+    assert_eq!(run(&mut worker, &mut queue), 1);
     assert_eq!(next_frame(&animation), Some(20));
-    assert_eq!(rest, 20 / MAX_SKIPS_PER_TURN - 1, "20 / skips turns in all, the last also decoding frame 20");
 }
 
 #[test]
-fn a_rewind_shares_the_worker_with_a_playing_animation() {
+fn a_turn_yields_after_a_few_frames_while_others_wait() {
+    let animation = slot(gif(16, 30), 16, 30);
+    let other = slot(gif(16, 8), 16, 8);
+    let mut worker = Worker::default();
+    let mut queue = VecDeque::new();
+    ask(&animation, &mut queue, 20, None);
+    ask(&other, &mut queue, 1, None);
+    step(&mut worker, &mut queue);
+    assert_eq!(worker.decoders[&animation.id].live.next_pos, MAX_SKIPS_PER_TURN);
+    assert!(matches!(queue.back(), Some(AnimCmd::Decode(_))), "it goes to the back of the queue");
+    step(&mut worker, &mut queue);
+    assert_eq!(next_frame(&other), Some(1));
+    // Alone again, the next turn finishes the way to frame 20.
+    assert_eq!(run(&mut worker, &mut queue), 1);
+    assert_eq!(next_frame(&animation), Some(20));
+}
+
+#[test]
+fn a_long_seek_shares_the_worker_with_a_playing_animation() {
     let long = slot(gif(16, 80), 16, 80);
     let playing = slot(gif(16, 8), 16, 8);
     let mut worker = Worker::default();
@@ -292,7 +308,7 @@ fn a_trim_during_a_turn_queues_a_release_and_makes_the_turn_obsolete() {
 }
 
 #[test]
-fn a_rewind_past_a_broken_frame_records_the_broken_frame() {
+fn a_seek_past_a_broken_frame_records_the_broken_frame() {
     let bytes = break_frame(&gif(16, 30), 10);
     let animation = slot(bytes, 16, 30);
     let mut worker = Worker::default();
@@ -312,16 +328,60 @@ fn an_animation_plays_only_the_frames_before_a_broken_one() {
     let mut queue = VecDeque::new();
     ask(&animation, &mut queue, 12, None);
     run(&mut worker, &mut queue);
-    let motion = Motion {
-        frames: Vec::new(),
-        stream: Some(Arc::clone(&animation)),
-        ends: (1..=30).map(|i| f64::from(i) * 0.1).collect(),
-        plays: None,
-    };
-    assert_eq!(motion.at(0.95), (9, Some(1.0)));
-    // A play now lasts 1 s (frames 0..10), as an eager decode of the same file plays.
-    assert_eq!(motion.at(1.05).0, 0);
-    assert!((motion.at(1.05).1.unwrap() - 1.1).abs() < 1e-9);
+    let ends = super::super::scan_gif_ends(&animation.bytes).unwrap();
+    assert_eq!(ends.len(), 30, "the block structure still names 30 frames");
+    let streamed = Motion { frames: Vec::new(), stream: Some(Arc::clone(&animation)), ends, plays: None };
+    // An eager decode of the same file stops at the broken frame: it plays frames 0..10.
+    let eager = decode(Arc::clone(&animation.bytes), None, Frames::Eager, &|| true).unwrap().unwrap();
+    let eager = eager.motion.unwrap();
+    assert_eq!(eager.ends.len(), 10);
+    for tenth in 0..40 {
+        let t = f64::from(tenth) * 0.07;
+        assert_eq!(streamed.at(t), eager.at(t), "at {t} s");
+    }
+}
+
+#[test]
+fn a_paint_shows_a_frame_that_landed_late_rather_than_holding_an_older_one() {
+    let mut state = SlotState { current: Some((3, no_mips())), next: Some((5, no_mips())), ..SlotState::default() };
+    let (shown, wish) = state.show(8, 60);
+    assert_eq!(shown.map(|(frame, _)| frame), Some(5), "5 is between 3 and 8");
+    assert_eq!(wish, Wish::Waiting);
+    // Past the target in play order: kept for later, not shown.
+    state.next = Some((9, no_mips()));
+    let (shown, _) = state.show(8, 60);
+    assert_eq!(shown.map(|(frame, _)| frame), Some(5));
+    assert_eq!(next_frame_of(&state), Some(9));
+    // Across the loop's wrap: 1 is between 58 and 3.
+    state.current = Some((58, no_mips()));
+    state.next = Some((1, no_mips()));
+    let (shown, _) = state.show(3, 60);
+    assert_eq!(shown.map(|(frame, _)| frame), Some(1));
+    // The frame asked for shows and the one after it is asked ahead.
+    state.next = Some((3, no_mips()));
+    let (shown, wish) = state.show(3, 60);
+    assert_eq!(shown.map(|(frame, _)| frame), Some(3));
+    assert_eq!(wish, Wish::Ahead(4));
+}
+
+fn next_frame_of(state: &SlotState) -> Option<usize> {
+    state.next.as_ref().map(|(frame, _)| *frame)
+}
+
+#[test]
+fn the_sweep_keeps_a_decoder_whose_slot_waits_for_a_turn() {
+    let waiting = slot(gif(16, 12), 16, 12);
+    let idle = slot(gif(16, 12), 16, 12);
+    let mut worker = Worker::default();
+    let mut queue = VecDeque::new();
+    ask(&waiting, &mut queue, 1, None);
+    ask(&idle, &mut queue, 1, None);
+    run(&mut worker, &mut queue);
+    ask(&waiting, &mut queue, 2, None);
+    worker.sweep(rune_core::time::now() + WORKER_IDLE_TIMEOUT + Duration::from_secs(1));
+    assert!(worker.decoders.contains_key(&waiting.id), "its turn is queued");
+    assert!(!worker.decoders.contains_key(&idle.id));
+    assert!(!idle.lock().decoder_open);
 }
 
 #[test]
