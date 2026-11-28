@@ -43,7 +43,7 @@ pub(crate) enum Frames {
 pub(crate) enum FrameMips<'a> {
     Borrowed(&'a [Mip]),
     #[cfg(not(target_arch = "wasm32"))]
-    Owned(std::sync::Arc<Vec<Mip>>),
+    Owned(Arc<Vec<Mip>>),
 }
 
 impl std::ops::Deref for FrameMips<'_> {

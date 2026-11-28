@@ -12,9 +12,10 @@
 //!
 //! Each trim starts a new *generation*. A turn remembers the generation it began in: its frame
 //! is kept only while the current generation still wants it, and a trim's release closes the
-//! decoder only if no turn of a newer generation has used it since. A turn decodes at most
-//! [`MAX_SKIPS_PER_TURN`] frames on the way to its target before going to the back of the queue,
-//! so one animation rewinding never holds up the others.
+//! decoder only if no turn of a newer generation has used it since. While other animations wait,
+//! a turn decodes at most [`MAX_SKIPS_PER_TURN`] frames on the way to its target before going to
+//! the back of the queue, so one animation rewinding never holds up the others; alone, it goes
+//! straight to its target.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
@@ -28,7 +29,8 @@ use rune_core::time::Instant;
 
 use super::{FrameMips, Kind, Mip, icc, mips_bytes, open_frames, process_frame};
 
-/// Frames a turn may decode and discard on the way to its target before it yields the worker.
+/// Frames a turn may decode and discard on the way to its target before it yields the worker to
+/// other animations waiting.
 const MAX_SKIPS_PER_TURN: usize = 4;
 
 /// How long a decoder stays open untouched, and how long the worker waits for work before it
@@ -48,6 +50,9 @@ pub(crate) struct StreamSlot {
     state: Mutex<SlotState>,
 }
 
+/// A decoded frame: its index and its mip chain.
+type Held = (usize, Arc<Vec<Mip>>);
+
 /// What the UI side and the worker know about one slot. The fields change only through the
 /// transitions below.
 #[derive(Default)]
@@ -55,8 +60,8 @@ struct SlotState {
     /// Bumped by `trim`; a turn of an older generation is obsolete.
     generation: u64,
     /// The frame shown last and the one decoded ahead of it.
-    current: Option<(usize, Arc<Vec<Mip>>)>,
-    next: Option<(usize, Arc<Vec<Mip>>)>,
+    current: Option<Held>,
+    next: Option<Held>,
     /// The frame the UI wants decoded, always of the current generation.
     pending: Option<usize>,
     /// Whether a `Decode` for this slot waits in the worker's queue.
@@ -88,6 +93,15 @@ enum Outcome {
     Failed { at: usize },
 }
 
+/// What a paint should ask the worker for after [`SlotState::show`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wish {
+    /// The frame after the one shown, decoded ahead (frame 0 asks nothing).
+    Ahead(usize),
+    /// The frame asked to show, which isn't decoded yet; the paint waits for it.
+    Waiting,
+}
+
 /// What the worker does after a turn.
 #[derive(Default)]
 struct Finished {
@@ -105,8 +119,31 @@ impl SlotState {
         self.failed_from.map_or(total, |failed| failed.min(total))
     }
 
+    /// What a paint of `target` (a frame that plays) shows: the frame it is, or the frame held
+    /// meanwhile; `None` is frame 0, which [`super::super::Decoded::mips`] keeps. A decoded frame
+    /// between the one shown and `target`, in play order, is shown rather than held back.
+    fn show(&mut self, target: usize, playable: usize) -> (Option<Held>, Wish) {
+        let after = if target + 1 < playable { target + 1 } else { 0 };
+        if target == 0 {
+            return (None, Wish::Ahead(after));
+        }
+        if let Some(current) = self.current.as_ref().filter(|(frame, _)| *frame == target) {
+            return (Some((current.0, Arc::clone(&current.1))), Wish::Ahead(after));
+        }
+        let shown = self.current.as_ref().map_or(0, |(frame, _)| *frame);
+        // How far `frame` is ahead of the shown frame, going forward and wrapping.
+        let ahead = |frame: usize| (frame + playable - shown % playable) % playable;
+        let landed = self.next.as_ref().map(|(frame, _)| *frame);
+        if let Some(frame) = landed.filter(|&frame| frame == target || (ahead(frame) > 0 && ahead(frame) < ahead(target))) {
+            let next = self.next.take().map(|(_, mips)| mips);
+            self.current = next.map(|mips| (frame, mips));
+        }
+        let wish = if self.current.as_ref().is_some_and(|(frame, _)| *frame == target) { Wish::Ahead(after) } else { Wish::Waiting };
+        (self.current.as_ref().map(|(frame, mips)| (*frame, Arc::clone(mips))), wish)
+    }
+
     fn holds(&self, frame: usize) -> bool {
-        let is = |kept: &Option<(usize, Arc<Vec<Mip>>)>| kept.as_ref().is_some_and(|(f, _)| *f == frame);
+        let is = |kept: &Option<Held>| kept.as_ref().is_some_and(|(f, _)| *f == frame);
         is(&self.current) || is(&self.next)
     }
 
@@ -232,13 +269,13 @@ impl StreamSlot {
         self.lock().playable(self.total_frames)
     }
 
-    /// Bytes kept for this animation: the encoded file, its ICC profile and the decoded frames
-    /// it holds (exact), plus one canvas of the animation's full size while the worker has its
-    /// decoder open (an estimate: decoder internals and a frame's transient buffers aren't
-    /// counted).
+    /// Bytes kept for this animation: the encoded file (shared with the caller if it keeps the
+    /// same `Arc`), its ICC profile and the decoded frames it holds (exact), plus one canvas of
+    /// the animation's full size while the worker has its decoder open (an estimate: decoder
+    /// internals and a frame's transient buffers aren't counted).
     pub(super) fn retained_bytes(&self) -> usize {
         let state = self.lock();
-        let kept = |kept: &Option<(usize, Arc<Vec<Mip>>)>| kept.as_ref().map_or(0, |(_, mips)| mips_bytes(mips));
+        let kept = |kept: &Option<Held>| kept.as_ref().map_or(0, |(_, mips)| mips_bytes(mips));
         let canvas = if state.decoder_open { self.canvas_bytes } else { 0 };
         self.bytes
             .len()
@@ -269,30 +306,19 @@ impl StreamSlot {
             return (0, FrameMips::Borrowed(first));
         }
         let target = i.min(playable - 1);
-        let after = if target + 1 < playable { target + 1 } else { 0 };
-        let shown = if target == 0 {
-            Some((0, FrameMips::Borrowed(first)))
-        } else if let Some((_, mips)) = state.current.as_ref().filter(|(frame, _)| *frame == target) {
-            Some((target, FrameMips::Owned(Arc::clone(mips))))
-        } else if let Some((frame, mips)) = state.next.take_if(|(frame, _)| *frame == target) {
-            state.current = Some((frame, Arc::clone(&mips)));
-            Some((target, FrameMips::Owned(mips)))
-        } else {
-            None
-        };
-        if let Some(shown) = shown {
-            self.ask(&mut state, after, playable, None);
-            return shown;
+        let (shown, wish) = state.show(target, playable);
+        match wish {
+            Wish::Ahead(frame) => self.ask(&mut state, frame, playable, None),
+            Wish::Waiting => self.ask(&mut state, target, playable, Some(Arc::downgrade(source))),
         }
-        self.ask(&mut state, target, playable, Some(Arc::downgrade(source)));
-        match &state.current {
-            Some((frame, mips)) => (*frame, FrameMips::Owned(Arc::clone(mips))),
+        match shown {
+            Some((frame, mips)) => (frame, FrameMips::Owned(mips)),
             None => (0, FrameMips::Borrowed(first)),
         }
     }
 
     fn ask(self: &Arc<Self>, state: &mut SlotState, frame: usize, playable: usize, wake: Option<Weak<Source>>) {
-        if state.request(frame, playable, wake) && !push(AnimCmd::Decode(Arc::downgrade(self))) {
+        if state.request(frame, playable, wake) && !push(Arc::downgrade(self)) {
             state.request_dropped();
         }
     }
@@ -326,10 +352,11 @@ fn lock_queue() -> MutexGuard<'static, Queue> {
     QUEUE.0.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Queues `cmd`, starting the worker if it isn't running; `false` when it couldn't start.
-fn push(cmd: AnimCmd) -> bool {
+/// Queues a turn for `slot`, starting the worker if it isn't running; `false` when it couldn't
+/// start.
+fn push(slot: Weak<StreamSlot>) -> bool {
     let mut queue = lock_queue();
-    queue.cmds.push_back(cmd);
+    queue.cmds.push_back(AnimCmd::Decode(slot.clone()));
     if queue.running {
         QUEUE.1.notify_one();
         return true;
@@ -339,7 +366,11 @@ fn push(cmd: AnimCmd) -> bool {
     if rune_core::task::spawn("rune-anim", worker_loop).is_err() {
         let mut queue = lock_queue();
         queue.running = false;
-        queue.cmds.clear();
+        // Only this call's command goes (its caller undoes its wish); others queued meanwhile
+        // stay, still marked queued, for the next push that starts the worker.
+        if let Some(at) = queue.cmds.iter().rposition(|cmd| matches!(cmd, AnimCmd::Decode(queued) if queued.ptr_eq(&slot))) {
+            queue.cmds.remove(at);
+        }
         return false;
     }
     true
@@ -369,9 +400,9 @@ impl LiveStream {
         Some(Self { frames, next_pos: 0, transform })
     }
 
-    /// Steps toward `target` (reopening to go back), decoding and discarding at most
-    /// [`MAX_SKIPS_PER_TURN`] frames on the way.
-    fn advance(&mut self, slot: &StreamSlot, target: usize) -> Outcome {
+    /// Steps toward `target` (reopening to go back). Every [`MAX_SKIPS_PER_TURN`] frames decoded
+    /// and discarded on the way, it stops if `others_waiting`.
+    fn advance(&mut self, slot: &StreamSlot, target: usize, others_waiting: &dyn Fn() -> bool) -> Outcome {
         if target < self.next_pos {
             let Some(fresh) = Self::open(slot) else { return Outcome::Failed { at: 1 } };
             *self = fresh;
@@ -379,7 +410,10 @@ impl LiveStream {
         let mut skipped = 0;
         while self.next_pos < target {
             if skipped == MAX_SKIPS_PER_TURN {
-                return Outcome::Behind;
+                if others_waiting() {
+                    return Outcome::Behind;
+                }
+                skipped = 0;
             }
             let Some(Ok(_)) = self.frames.next() else { return Outcome::Failed { at: self.next_pos } };
             self.next_pos += 1;
@@ -417,9 +451,10 @@ struct Worker {
 }
 
 impl Worker {
-    fn handle(&mut self, cmd: AnimCmd, now: Instant) -> Handled {
+    /// Runs `cmd` at `now`; `others_waiting` says whether other commands wait behind it.
+    fn handle(&mut self, cmd: AnimCmd, now: Instant, others_waiting: &dyn Fn() -> bool) -> Handled {
         match cmd {
-            AnimCmd::Decode(weak) => self.turn(weak, now),
+            AnimCmd::Decode(weak) => self.turn(weak, now, others_waiting),
             AnimCmd::Release { id, generation } => {
                 let obsolete = self.decoders.get(&id).is_some_and(|decoder| {
                     decoder.generation < generation
@@ -437,24 +472,20 @@ impl Worker {
         }
     }
 
-    fn turn(&mut self, weak: Weak<StreamSlot>, now: Instant) -> Handled {
+    fn turn(&mut self, weak: Weak<StreamSlot>, now: Instant, others_waiting: &dyn Fn() -> bool) -> Handled {
         let Some(slot) = weak.upgrade() else { return Handled::default() };
         let Some(turn) = slot.lock().begin() else { return Handled::default() };
-        let outcome = match self.decoders.entry(slot.id) {
-            Entry::Occupied(mut entry) => {
-                let decoder = entry.get_mut();
-                decoder.generation = turn.generation;
-                decoder.last_used = now;
-                decoder.live.advance(&slot, turn.frame)
-            }
-            Entry::Vacant(entry) => match LiveStream::open(&slot) {
-                Some(live) => {
-                    let decoder = Decoder { slot: weak.clone(), live, generation: turn.generation, last_used: now };
-                    entry.insert(decoder).live.advance(&slot, turn.frame)
-                }
-                None => Outcome::Failed { at: 1 },
-            },
-        };
+        let decoders = &mut self.decoders;
+        let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            step_decoder(decoders, &slot, &weak, turn, now, others_waiting)
+        }));
+        // A codec that panics on a file (a malformed one can still trip one) fails this
+        // animation from the frame it was on, as `Input::decode_caught` fails one image, rather
+        // than taking the worker, and every animation with it, down.
+        let outcome = stepped.unwrap_or_else(|_| {
+            let reached = self.decoders.get(&slot.id).map_or(1, |decoder| decoder.live.next_pos);
+            Outcome::Failed { at: reached.min(turn.frame).max(1) }
+        });
         // A decoder that failed can't go on; a later wish reopens it.
         if matches!(outcome, Outcome::Failed { .. }) {
             self.decoders.remove(&slot.id);
@@ -481,17 +512,50 @@ impl Worker {
         }
     }
 
-    /// Closes decoders untouched for [`WORKER_IDLE_TIMEOUT`].
+    /// Closes decoders untouched for [`WORKER_IDLE_TIMEOUT`] whose slots wait for nothing (a
+    /// slot whose turn is queued behind slow work keeps its place in the file).
     fn sweep(&mut self, now: Instant) {
         let idle: Vec<u64> = self
             .decoders
             .iter()
-            .filter(|(_, decoder)| now.saturating_duration_since(decoder.last_used) >= WORKER_IDLE_TIMEOUT)
+            .filter(|(_, decoder)| {
+                now.saturating_duration_since(decoder.last_used) >= WORKER_IDLE_TIMEOUT
+                    && decoder.slot.upgrade().is_none_or(|slot| {
+                        let state = slot.lock();
+                        state.pending.is_none() && !state.queued
+                    })
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in idle {
             self.close(id);
         }
+    }
+}
+
+/// One turn's decoding: `slot`'s decoder (opened if it has none) stepped toward `turn.frame`.
+fn step_decoder(
+    decoders: &mut HashMap<u64, Decoder>,
+    slot: &StreamSlot,
+    weak: &Weak<StreamSlot>,
+    turn: Turn,
+    now: Instant,
+    others_waiting: &dyn Fn() -> bool,
+) -> Outcome {
+    match decoders.entry(slot.id) {
+        Entry::Occupied(mut entry) => {
+            let decoder = entry.get_mut();
+            decoder.generation = turn.generation;
+            decoder.last_used = now;
+            decoder.live.advance(slot, turn.frame, others_waiting)
+        }
+        Entry::Vacant(entry) => match LiveStream::open(slot) {
+            Some(live) => {
+                let decoder = Decoder { slot: weak.clone(), live, generation: turn.generation, last_used: now };
+                entry.insert(decoder).live.advance(slot, turn.frame, others_waiting)
+            }
+            None => Outcome::Failed { at: 1 },
+        },
     }
 }
 
@@ -522,9 +586,9 @@ fn worker_loop() {
             last_sweep = now;
         }
         let Some(cmd) = cmd else { continue };
-        let handled = worker.handle(cmd, now);
+        let handled = worker.handle(cmd, now, &|| !lock_queue().cmds.is_empty());
         if let Some(slot) = handled.requeue {
-            push(AnimCmd::Decode(slot));
+            push(slot);
         }
         if let Some(source) = handled.wake.and_then(|wake| wake.upgrade()) {
             source.notify();
