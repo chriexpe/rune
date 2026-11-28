@@ -163,6 +163,8 @@ pub struct Tx {
     pub(crate) assistive: bool,
     /// Not `Tx::window_visible`, so a `Tx` no runtime made reads as visible.
     pub(crate) window_hidden: bool,
+    /// `Tx::window_maximized`.
+    pub(crate) window_maximized: bool,
     /// `Tx::by_keys`.
     pub(crate) by_keys: bool,
     /// The text selection as the event arrived (`Tx::text_selection`).
@@ -802,6 +804,15 @@ impl Tx {
     /// [`App::on_visibility`]: crate::App::on_visibility
     pub fn window_visible(&self) -> bool {
         !self.window_hidden
+    }
+
+    /// Whether the window is maximized as this event arrived: the confirmed OS state that
+    /// [`Cx::is_maximized`] reports to views, for state code that saves it (a window reopened
+    /// maximized next launch, `App::maximized`).
+    ///
+    /// [`Cx::is_maximized`]: crate::Cx::is_maximized
+    pub fn window_maximized(&self) -> bool {
+        self.window_maximized
     }
 
     /// Whether keyboard focus was showing its ring (`:focus-visible`) as this event arrived

@@ -484,3 +484,18 @@ fn a_handler_that_queues_work_or_requests_a_poll_has_its_work_polled_in_the_same
         assert_eq!(rt.wake_deadline(), None, "request={request}: no extra wake is left armed");
     }
 }
+
+/// State code reads the confirmed maximized state with `Tx::window_maximized`, as views read
+/// `Cx::is_maximized`.
+#[test]
+fn a_tx_reads_whether_the_window_is_maximized() {
+    #[derive(Default)]
+    struct Seen { maximized: Vec<bool> }
+    let mut rt = Runtime::new(Seen::default(), |_: &Seen, _: &mut Cx<Seen>| el(), (100.0, 50.0), Env { system_dark: true, scale: 1.0 });
+    rt.update(|seen, tx| seen.maximized.push(tx.window_maximized()));
+    rt.set_maximized(true);
+    rt.update(|seen, tx| seen.maximized.push(tx.window_maximized()));
+    rt.set_maximized(false);
+    rt.update(|seen, tx| seen.maximized.push(tx.window_maximized()));
+    assert_eq!(rt.state.maximized, [false, true, false]);
+}
