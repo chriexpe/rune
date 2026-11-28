@@ -169,8 +169,11 @@ impl Image {
     pub fn is_animated(&self) -> bool {
         self.decoded().is_some_and(|r| r.is_ok_and(|d| d.motion.is_some()))
     }
-    /// Exact live CPU pixel/decoder bytes currently held by this image (mip chains plus any
-    /// retained animation frames or streaming buffers). Returns `0` while pending or on error.
+    /// CPU bytes this image keeps: its decoded pixels and any animation frames it holds
+    /// (exact), and for an animation that streams, its encoded file and ICC profile (exact)
+    /// plus one canvas of its full size while its decoder is open (an estimate of the decoder's
+    /// memory; decoder internals and a frame's transient buffers aren't counted). `0` while
+    /// pending or on error.
     pub fn decoded_bytes(&self) -> usize {
         let Some(Ok(d)) = self.decoded() else { return 0 };
         let base: usize = d.mips.iter().fold(0usize, |acc, m| acc.saturating_add(m.pixels.len()));
@@ -231,6 +234,7 @@ enum Input {
     Encoded(Arc<[u8]>),
     EncodedScaled(Arc<[u8]>, u32),
     EncodedScaledAnimated(Arc<[u8]>, u32),
+    EncodedAnimated(Arc<[u8]>),
     Rgba(u32, u32, Arc<[u8]>),
     Icon(
         #[cfg_attr(target_arch = "wasm32", allow(dead_code))] std::path::PathBuf,
@@ -254,7 +258,8 @@ enum Input {
 impl Input {
     fn decode(self, alive: &dyn Fn() -> bool) -> Result<Decoded, DecodeFailure> {
         match self {
-            Input::Encoded(bytes) => decode_arc(bytes, alive).map_err(DecodeFailure::from),
+            Input::Encoded(bytes) => decode_arc(bytes, animated::Frames::Eager, alive).map_err(DecodeFailure::from),
+            Input::EncodedAnimated(bytes) => decode_arc(bytes, animated::Frames::Streaming, alive).map_err(DecodeFailure::from),
             Input::EncodedScaled(bytes, max_px) => decode_scaled(&bytes, max_px).map_err(DecodeFailure::from),
             Input::EncodedScaledAnimated(bytes, max_px) => decode_scaled_animated(bytes, max_px, alive).map_err(DecodeFailure::from),
             Input::Rgba(w, h, bytes) => mip_chain(w, h, &bytes).map_err(DecodeFailure::from),
@@ -274,7 +279,7 @@ impl Input {
                         .and_then(|(w, h, intrinsic, bytes)| mip_chain_with_intrinsic(w, h, &bytes, Some(intrinsic)))
                         .map_err(DecodeFailure::from)
                 } else {
-                    decode_arc(bytes.into(), alive).map_err(DecodeFailure::from)
+                    decode_arc(bytes.into(), animated::Frames::Eager, alive).map_err(DecodeFailure::from)
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -486,6 +491,21 @@ impl ImageCache {
         self.request(*hash.finalize().as_bytes(), Input::EncodedScaledAnimated(bytes, max_px))
     }
 
+    /// Like [`ImageCache::load`] (full size, every format), except that an animation too large
+    /// to keep in memory streams its frames on demand instead of showing its first frame still:
+    /// for a viewer that shows an animation whole and lets it be zoomed.
+    ///
+    /// Small animations stay in memory; larger ones keep frame 0, the encoded bytes and the
+    /// frames being shown, decoded by a background thread. Stills decode as with
+    /// [`ImageCache::load`]. Handles are content-addressed separately from the other loads.
+    pub fn load_animated(&self, bytes: impl Into<Arc<[u8]>>) -> Image {
+        let bytes = bytes.into();
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-encoded-animated\0");
+        hash.update(&bytes);
+        self.request(*hash.finalize().as_bytes(), Input::EncodedAnimated(bytes))
+    }
+
     /// SVG or SVGZ bytes rasterized to fit `size_pt` points square at `scale` device pixels per
     /// point (pass the window's `Env::scale`), keeping the drawing's aspect ratio.
     /// Rasterize at the largest size the image draws at: smaller draws use its mips, so 16 pt at
@@ -677,7 +697,7 @@ impl ImageCache {
                         if !wanted(&weak) { return; }
                         match fetched { Ok(fetched) => from_url::land_in_slices(&url, fetched, px, None).await, Err(e) => Err(e) }.map_err(DecodeFailure::from)
                     }
-                    Input::Encoded(bytes) if browser_decodes(&bytes) => {
+                    Input::Encoded(bytes) | Input::EncodedAnimated(bytes) if browser_decodes(&bytes) => {
                         let decoded = from_url::decode_in_browser(&bytes).await;
                         if !wanted(&weak) { return; }
                         match decoded { Ok(fetched) => from_url::land_in_slices("image", fetched, 0, None).await, Err(e) => Err(e) }.map_err(DecodeFailure::from)
@@ -760,10 +780,11 @@ fn read_regular_file_checked(path: &std::path::Path) -> Result<Vec<u8>, DecodeFa
 
 #[cfg(test)]
 fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
-    decode_arc(Arc::from(bytes), &|| true)
+    decode_arc(Arc::from(bytes), animated::Frames::Eager, &|| true)
 }
 
-fn decode_arc(bytes: Arc<[u8]>, alive: &dyn Fn() -> bool) -> Result<Decoded, ImageError> {
+/// `bytes` at their full size; `frames` says how many of an animation's frames stay in memory.
+fn decode_arc(bytes: Arc<[u8]>, frames: animated::Frames, alive: &dyn Fn() -> bool) -> Result<Decoded, ImageError> {
     if is_svg(&bytes) {
         let (w, h, intrinsic, rgba) = svg_rgba_with_size(&bytes, 0)?;
         return mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic));
@@ -777,7 +798,7 @@ fn decode_arc(bytes: Arc<[u8]>, alive: &dyn Fn() -> bool) -> Result<Decoded, Ima
         let (w, h, rgba) = decode_still_raster(png, None)?;
         return mip_chain(w, h, &rgba);
     }
-    if let Some(animation) = animated::decode(Arc::clone(&bytes), None, alive) {
+    if let Some(animation) = animated::decode(Arc::clone(&bytes), None, frames, alive) {
         return animation;
     }
     let (w, h, rgba) = decode_still_raster(&bytes, None)?;
@@ -795,7 +816,7 @@ fn decode_scaled_animated(bytes: Arc<[u8]>, max_px: u32, alive: &dyn Fn() -> boo
         return mip_chain(w, h, &rgba);
     }
     if !bytes.starts_with(b"icns")
-        && let Some(animation) = animated::decode(Arc::clone(&bytes), Some(max_px), alive)
+        && let Some(animation) = animated::decode(Arc::clone(&bytes), Some(max_px), animated::Frames::Streaming, alive)
     {
         return animation;
     }

@@ -1496,3 +1496,35 @@ fn load_scaled_animated_preserves_gif_disposal_and_apng_icc() {
     assert!(got0.iter().zip(expected_f0).all(|(g, e)| g.abs_diff(e) <= 1), "f0={got0:?} vs {expected_f0:?}");
     assert!(got1.iter().zip(expected_f1).all(|(g, e)| g.abs_diff(e) <= 1), "f1={got1:?} vs {expected_f1:?}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn load_keeps_every_frame_and_load_animated_streams_at_full_size() {
+    use image::codecs::gif::GifEncoder;
+    use image::{Delay, Frame};
+
+    // 60 frames at 128 px: past the 4 MiB the animated loads keep, well within `load`'s 256 MiB.
+    let mut gif = Vec::new();
+    {
+        let mut encoder = GifEncoder::new(&mut gif);
+        for i in 0..60u8 {
+            let frame = image::RgbaImage::from_pixel(128, 128, image::Rgba([i.wrapping_mul(4), 90, 200, 255]));
+            encoder.encode_frame(Frame::from_parts(frame, 0, 0, Delay::from_numer_denom_ms(50, 1))).unwrap();
+        }
+    }
+    let gif: Arc<[u8]> = gif.into();
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let eager = cache.load(Arc::clone(&gif));
+    let streamed = cache.load_animated(Arc::clone(&gif));
+    assert_eq!(eager.wait(), Ok([128, 128]));
+    assert_eq!(streamed.wait(), Ok([128, 128]), "full size, for zooming");
+    assert!(!Arc::ptr_eq(&eager.0, &streamed.0), "distinct cache keys");
+    let motion = |image: &Image| {
+        let Some(Ok(decoded)) = image.decoded() else { panic!("decoded") };
+        let motion = decoded.motion.as_ref().expect("animated");
+        (motion.stream.is_some(), motion.frames.len())
+    };
+    assert_eq!(motion(&eager), (false, 59), "load keeps every frame, as it always has");
+    assert_eq!(motion(&streamed), (true, 0), "load_animated streams");
+    assert!(streamed.decoded_bytes() < eager.decoded_bytes() / 4);
+}

@@ -1,43 +1,52 @@
-//! Animated GIF, WebP and PNG (APNG): composited onto the canvas with exact disposal,
-//! transparency, embedded ICC-to-sRGB colour management, optional display-size downsampling,
-//! and linear-light mip generation.
+//! Animated GIF, WebP and PNG (APNG): every frame composited onto the canvas with exact disposal,
+//! transparency and embedded ICC-to-sRGB conversion, optionally downsampled to a display size,
+//! each given a linear-light mip chain, with the time each one ends. A paint picks the frame for
+//! its clock (`Motion::at`) and wakes for the next only while the image is drawn.
 //!
-//! Small animations (whose scaled decoded frames fit within [`CACHED_BUDGET`]) keep every frame
-//! in memory for zero-CPU playback. Larger animations stream frames on demand through a single
-//! shared background stepper (keeping only frame 0, the encoded bytes, and the active/prefetched
-//! frame) so a long high-DPI GIF uses a few MiB instead of tens or hundreds of MiB, and drops
-//! its streaming decoder as soon as it leaves the screen.
+//! How many frames stay in memory is the caller's choice ([`Frames`]): `Eager` keeps every frame
+//! up to [`EAGER_BUDGET`] and shows a larger animation's first frame still (what
+//! [`crate::ImageCache::load`] has always done); `Streaming` keeps an animation eagerly up to
+//! `CACHED_BUDGET` and decodes a larger one frame by frame through [`stream`] (native targets;
+//! the web keeps the eager rule). Streaming is never implied: only the `*_animated` loads ask for it.
 
 use std::io::Cursor;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::collections::{HashMap, VecDeque};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Condvar, Mutex, Weak};
 
 use image::{AnimationDecoder, ImageDecoder};
 
 use super::{Decoded, ImageError, Mip, icc, maybe_downsample_rgba, mip_chain, scaled_dimensions};
 
-/// Maximum decoded pixel bytes kept eagerly in RAM for one cached animation (4 MiB). Larger
-/// animations switch to on-demand streaming on native targets (or fall back to still on web
-/// past [`WEB_BUDGET`]).
+#[cfg(not(target_arch = "wasm32"))]
+mod stream;
+
+/// Decoded pixels the frames of one eager animation may take, mips included; a larger one shows
+/// its first frame still.
+const EAGER_BUDGET: usize = 256 << 20;
+
+/// Decoded pixels the frames of one streaming-policy animation may take before it streams
+/// instead (4 MiB).
+#[cfg(not(target_arch = "wasm32"))]
 const CACHED_BUDGET: usize = 4 << 20;
 
-/// Web fallback cap when streaming is unavailable (matches legacy 256 MiB ceiling).
-#[cfg(target_arch = "wasm32")]
-const WEB_BUDGET: usize = 256 << 20;
+/// How many frames of an animation stay decoded in memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Frames {
+    /// Every frame, up to [`EAGER_BUDGET`]; past it, the first frame still.
+    Eager,
+    /// Every frame up to `CACHED_BUDGET`; past it, frames decode on demand on native targets
+    /// (the web keeps the eager rule).
+    Streaming,
+}
 
 /// Borrowed or shared mip slice for one animation frame.
 pub(crate) enum FrameMips<'a> {
     Borrowed(&'a [Mip]),
     #[cfg(not(target_arch = "wasm32"))]
-    Owned(Arc<Vec<Mip>>),
+    Owned(std::sync::Arc<Vec<Mip>>),
 }
 
-impl<'a> std::ops::Deref for FrameMips<'a> {
+impl std::ops::Deref for FrameMips<'_> {
     type Target = [Mip];
 
     fn deref(&self) -> &[Mip] {
@@ -51,11 +60,11 @@ impl<'a> std::ops::Deref for FrameMips<'a> {
 
 /// The frames after the first (which is [`Decoded::mips`]) and when each frame ends.
 pub(crate) struct Motion {
-    /// Frames 1.. as mip chains when cached eagerly (empty when streaming).
+    /// Frames 1.. as mip chains when kept in memory (empty when streaming).
     pub frames: Vec<Vec<Mip>>,
-    /// On-demand streaming state for animations exceeding [`CACHED_BUDGET`].
+    /// Frames decoded on demand, for a streaming-policy animation past `CACHED_BUDGET`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) stream: Option<Arc<StreamSlot>>,
+    pub(crate) stream: Option<Arc<stream::StreamSlot>>,
     /// Seconds from the start of a play to the end of each frame, frame 0's first; the last is
     /// the length of a play.
     pub ends: Vec<f64>,
@@ -66,30 +75,45 @@ pub(crate) struct Motion {
 impl Motion {
     /// The frame `t` seconds after the animation started, and when (on the same clock) the
     /// next one shows; `None` once its last play has ended and it rests on its last frame.
+    ///
+    /// A streamed animation whose frame `k` turned out not to decode plays frames `..k` only,
+    /// as an eager decode of the same file would.
     pub(crate) fn at(&self, t: f64) -> (usize, Option<f64>) {
-        let last = self.ends.len() - 1;
+        let last = self.playable_frames() - 1;
         let period = self.ends[last];
-        if period <= 0.0 {
+        if last == 0 || period <= 0.0 {
             return (0, None);
         }
         let play = (t.max(0.0) / period).floor();
-        if self.plays.is_some_and(|n| play >= f64::from(n)) { return (last, None); }
+        if self.plays.is_some_and(|n| play >= f64::from(n)) {
+            return (last, None);
+        }
         let within = t.max(0.0) - play * period;
-        let i = self.ends.partition_point(|&end| end <= within).min(last);
+        let i = self.ends[..=last].partition_point(|&end| end <= within).min(last);
         (i, Some(play * period + self.ends[i]))
     }
 
-    /// Frame `i`'s mips, given frame 0's, plus the actual frame index returned (which may briefly
-    /// hold the previous frame while a streaming animation prefetches after a jump).
+    /// How many frames play: all of them, or a streamed animation's frames before the first
+    /// that failed to decode.
+    fn playable_frames(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(stream) = &self.stream {
+            return stream.playable_frames().clamp(1, self.ends.len());
+        }
+        self.ends.len()
+    }
+
+    /// Frame `i`'s mips, given frame 0's, and the frame they are: a streamed animation shows
+    /// the frame it has while the one asked for decodes, and `source` is woken when it lands.
     pub(crate) fn frame_for<'a>(
         &'a self,
         first: &'a [Mip],
         i: usize,
-        source: &Arc<rune_core::live::Source>,
+        source: &std::sync::Arc<rune_core::live::Source>,
     ) -> (usize, FrameMips<'a>) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(stream) = &self.stream {
-            return stream.frame_for(first, i, self.ends.len(), source);
+            return stream.frame_for(first, i, source);
         }
         #[cfg(target_arch = "wasm32")]
         let _ = source;
@@ -100,21 +124,18 @@ impl Motion {
         }
     }
 
-    /// Live CPU memory held by this motion (cached frames, or streaming source + active buffers).
+    /// Bytes this motion keeps: the kept frames' pixels, or a streamed animation's
+    /// [`stream::StreamSlot::retained_bytes`].
     pub(crate) fn decoded_bytes(&self) -> usize {
-        let cached: usize = self
-            .frames
-            .iter()
-            .flat_map(|chain| chain.iter())
-            .fold(0usize, |acc, mip| acc.saturating_add(mip.pixels.len()));
+        let kept = self.frames.iter().fold(0usize, |acc, chain| acc.saturating_add(mips_bytes(chain)));
         #[cfg(not(target_arch = "wasm32"))]
-        let streamed = self.stream.as_ref().map_or(0, |slot| slot.decoded_bytes());
+        let streamed = self.stream.as_ref().map_or(0, |slot| slot.retained_bytes());
         #[cfg(target_arch = "wasm32")]
         let streamed = 0;
-        cached.saturating_add(streamed)
+        kept.saturating_add(streamed)
     }
 
-    /// Drops transient streaming buffers and closes the background decoder when offscreen.
+    /// No longer drawn: a streamed animation drops its decoded frames and closes its decoder.
     pub(crate) fn trim_idle(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(stream) = &self.stream {
@@ -125,7 +146,7 @@ impl Motion {
 
 /// Which animated format `bytes` sniff as. A web build hands GIF and WebP to the browser,
 /// which decodes their first frame.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
     #[cfg(not(target_arch = "wasm32"))]
     Gif,
@@ -136,9 +157,13 @@ pub(crate) enum Kind {
 
 fn sniff(bytes: &[u8]) -> Option<Kind> {
     #[cfg(not(target_arch = "wasm32"))]
-    if bytes.starts_with(b"GIF8") { return Some(Kind::Gif); }
+    if bytes.starts_with(b"GIF8") {
+        return Some(Kind::Gif);
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" { return Some(Kind::WebP); }
+    if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(Kind::WebP);
+    }
     bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(Kind::Png)
 }
 
@@ -150,6 +175,37 @@ fn decoder_limits() -> image::Limits {
     limits
 }
 
+/// The frames `reader` holds as `kind`, composited on transparency; `None` when the decoder
+/// refuses them or the file isn't animated.
+fn open_frames<'a, R: std::io::BufRead + std::io::Seek + 'a>(cursor: R, kind: Kind) -> Option<image::Frames<'a>> {
+    match kind {
+        #[cfg(not(target_arch = "wasm32"))]
+        Kind::Gif => {
+            let mut decoder = image::codecs::gif::GifDecoder::new(cursor).ok()?;
+            decoder.set_limits(decoder_limits()).ok()?;
+            Some(decoder.into_frames())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Kind::WebP => {
+            let mut decoder = image::codecs::webp::WebPDecoder::new(cursor).ok()?;
+            decoder.set_limits(decoder_limits()).ok()?;
+            if !decoder.has_animation() {
+                return None;
+            }
+            // Browsers composite on transparency, whatever background the file names.
+            decoder.set_background_color(image::Rgba([0, 0, 0, 0])).ok()?;
+            Some(decoder.into_frames())
+        }
+        Kind::Png => {
+            let decoder = image::codecs::png::PngDecoder::with_limits(cursor, decoder_limits()).ok()?;
+            if !decoder.is_apng().ok()? {
+                return None;
+            }
+            Some(decoder.apng().ok()?.into_frames())
+        }
+    }
+}
+
 fn delay_secs(frame: &image::Frame) -> f64 {
     let (numer, denom) = frame.delay().numer_denom_ms();
     let ms = f64::from(numer) / f64::from(denom.max(1));
@@ -158,11 +214,8 @@ fn delay_secs(frame: &image::Frame) -> f64 {
     if ms <= 10.0 { 0.1 } else { ms / 1000.0 }
 }
 
-fn process_frame(
-    frame: image::Frame,
-    transform: Option<&icc::Transform>,
-    max_px: Option<u32>,
-) -> Result<Vec<Mip>, ImageError> {
+/// One composited frame as a mip chain: sRGB, then fitted inside `max_px` square when given.
+fn process_frame(frame: image::Frame, transform: Option<&icc::Transform>, max_px: Option<u32>) -> Result<Vec<Mip>, ImageError> {
     let mut buffer = frame.into_buffer();
     let (w, h) = (buffer.width(), buffer.height());
     if let Some(transform) = transform {
@@ -175,12 +228,14 @@ fn process_frame(
 /// An animation of more than one frame, or `None` for a still (or a format that isn't
 /// animated), which decodes as any image does.
 ///
-/// When `max_px` is `Some`, each composited frame is downsampled in linear-premultiplied light
-/// to fit `max_px` square (preserving aspect ratio and never upscaling) before mip generation.
-/// `alive` is checked cooperatively between frames so abandoned decodes abort early.
+/// `max_px` fits each composited frame inside that many device pixels square (in
+/// linear-premultiplied light, keeping the aspect ratio, never upscaling) before its mips.
+/// `frames` says how many frames stay in memory. `alive` is asked between frames so an
+/// abandoned decode stops early.
 pub(super) fn decode(
-    bytes: Arc<[u8]>,
+    bytes: std::sync::Arc<[u8]>,
     max_px: Option<u32>,
+    frames: Frames,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     let kind = sniff(&bytes)?;
@@ -189,34 +244,33 @@ pub(super) fn decode(
     let limits = decoder_limits();
     // Each format's own loop count: a GIF's says how often it repeats after its first play, a
     // WebP's and an APNG's how often it plays (as browsers count them).
-    let (size, icc_profile, mut frames, plays) = match kind {
+    let (size, icc_profile, plays) = match kind {
         #[cfg(not(target_arch = "wasm32"))]
         Kind::Gif => {
             let mut decoder = image::codecs::gif::GifDecoder::new(cursor).ok()?;
             decoder.set_limits(limits).ok()?;
             let icc_profile = decoder.icc_profile().ok().flatten();
-            let plays = finite(decoder.loop_count()).map(|n| n.saturating_add(1));
-            (decoder.dimensions(), icc_profile, decoder.into_frames(), plays)
+            (decoder.dimensions(), icc_profile, finite(decoder.loop_count()).map(|n| n.saturating_add(1)))
         }
         #[cfg(not(target_arch = "wasm32"))]
         Kind::WebP => {
             let mut decoder = image::codecs::webp::WebPDecoder::new(cursor).ok()?;
             decoder.set_limits(limits).ok()?;
-            if !decoder.has_animation() { return None; }
+            if !decoder.has_animation() {
+                return None;
+            }
             let icc_profile = decoder.icc_profile().ok().flatten();
-            // Browsers composite on transparency, whatever background the file names.
-            decoder.set_background_color(image::Rgba([0, 0, 0, 0])).ok()?;
-            let plays = finite(decoder.loop_count());
-            (decoder.dimensions(), icc_profile, decoder.into_frames(), plays)
+            (decoder.dimensions(), icc_profile, finite(decoder.loop_count()))
         }
         Kind::Png => {
             let mut decoder = image::codecs::png::PngDecoder::with_limits(cursor, limits).ok()?;
-            if !decoder.is_apng().ok()? { return None; }
+            if !decoder.is_apng().ok()? {
+                return None;
+            }
             let size = decoder.dimensions();
             let icc_profile = decoder.icc_profile().ok().flatten();
-            let decoder = decoder.apng().ok()?;
-            let plays = finite(decoder.loop_count());
-            (size, icc_profile, decoder.into_frames(), plays)
+            let plays = finite(decoder.apng().ok()?.loop_count());
+            (size, icc_profile, plays)
         }
     };
     let (w, h) = size;
@@ -227,52 +281,45 @@ pub(super) fn decode(
         Some(limit) => scaled_dimensions(w, h, limit),
         None => (w, h),
     };
-    let per_frame = (nw as usize)
-        .saturating_mul(nh as usize)
-        .saturating_mul(16)
-        / 3;
-    let transform = icc_profile.as_deref().and_then(icc::Transform::to_srgb);
-
-    // Fast path on native: for GIFs whose scanned frame count already exceeds CACHED_BUDGET,
-    // decode only frame 0 and switch directly to streaming without decoding frames 1..N up front.
+    let per_frame = (nw as usize).saturating_mul(nh as usize).saturating_mul(16) / 3;
     #[cfg(not(target_arch = "wasm32"))]
-    if kind == Kind::Gif
+    let streams = frames == Frames::Streaming;
+    #[cfg(target_arch = "wasm32")]
+    let streams = {
+        let _ = frames;
+        false
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let budget = if streams { CACHED_BUDGET } else { EAGER_BUDGET };
+    #[cfg(target_arch = "wasm32")]
+    let budget = EAGER_BUDGET;
+    let transform = icc_profile.as_deref().and_then(icc::Transform::to_srgb);
+    let mut all = open_frames(Cursor::new(bytes.as_ref()), kind)?;
+
+    // A GIF that will stream: its frame times come from its block structure, so frames 1..
+    // are never decoded up front.
+    #[cfg(not(target_arch = "wasm32"))]
+    if streams
+        && kind == Kind::Gif
         && let Some(ends) = scan_gif_ends(&bytes)
         && ends.len() >= 2
-        && ends.len().saturating_mul(per_frame) > CACHED_BUDGET
+        && ends.len().saturating_mul(per_frame) > budget
     {
         if !alive() {
             return Some(Err(ImageError("image decode cancelled".into())));
         }
-        let first_frame = match frames.next()? {
-            Ok(frame) => frame,
-            Err(e) => return Some(Err(error(e))),
+        let first = match all.next()? {
+            Ok(frame) => process_frame(frame, transform.as_ref(), max_px),
+            Err(e) => Err(error(e)),
         };
-        drop(frames);
-        let first = match process_frame(first_frame, transform.as_ref(), max_px) {
-            Ok(mips) => mips,
-            Err(e) => return Some(Err(e)),
-        };
-        let slot = StreamSlot::new(bytes, kind, max_px, icc_profile, (w, h), ends.len());
-        return Some(Ok(Decoded {
-            mips: first,
-            motion: Some(Box::new(Motion {
-                frames: Vec::new(),
-                stream: Some(slot),
-                ends,
-                plays,
-            })),
-            intrinsic: None,
-        }));
+        drop(all);
+        return Some(first.map(|first| streamed(bytes, kind, max_px, icc_profile, (w, h), first, ends, plays)));
     }
 
     let mut chains = Vec::new();
     let mut ends = Vec::new();
     let mut elapsed = 0.0;
-    #[cfg(not(target_arch = "wasm32"))]
-    let mut switched_to_stream = false;
-
-    while let Some(frame) = frames.next() {
+    while let Some(frame) = all.next() {
         if !alive() {
             return Some(Err(ImageError("image decode cancelled".into())));
         }
@@ -282,32 +329,30 @@ pub(super) fn decode(
             Err(_) if !chains.is_empty() => break,
             Err(e) => return Some(Err(error(e))),
         };
-        #[cfg(target_arch = "wasm32")]
-        if !chains.is_empty() && (chains.len() + 1).saturating_mul(per_frame) > WEB_BUDGET {
-            return Some(still(chains));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if !chains.is_empty() && (chains.len() + 1).saturating_mul(per_frame) > CACHED_BUDGET {
-            // Exceeds cached budget: free frames 1.. immediately, finish scanning remaining frame
-            // delays without retaining decoded pixels, and serve subsequent frames via streaming.
-            chains.truncate(1);
-            elapsed += delay_secs(&frame);
-            ends.push(elapsed);
-            drop(frame);
-            for rest in &mut frames {
-                if !alive() {
-                    return Some(Err(ImageError("image decode cancelled".into())));
-                }
-                match rest {
-                    Ok(f) => {
-                        elapsed += delay_secs(&f);
-                        ends.push(elapsed);
-                    }
-                    Err(_) => break,
-                }
+        if !chains.is_empty() && (chains.len() + 1).saturating_mul(per_frame) > budget {
+            if !streams {
+                return Some(still(chains));
             }
-            switched_to_stream = true;
-            break;
+            // Past the cached budget: keep frame 0 only, read the remaining frame times (the
+            // decoder composites each frame to find them, keeping none), and stream.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                chains.truncate(1);
+                elapsed += delay_secs(&frame);
+                ends.push(elapsed);
+                drop(frame);
+                for rest in &mut all {
+                    if !alive() {
+                        return Some(Err(ImageError("image decode cancelled".into())));
+                    }
+                    let Ok(rest) = rest else { break };
+                    elapsed += delay_secs(&rest);
+                    ends.push(elapsed);
+                }
+                drop(all);
+                let first = chains.into_iter().next()?;
+                return Some(Ok(streamed(bytes, kind, max_px, icc_profile, (w, h), first, ends, plays)));
+            }
         }
         elapsed += delay_secs(&frame);
         match process_frame(frame, transform.as_ref(), max_px) {
@@ -316,35 +361,13 @@ pub(super) fn decode(
         }
         ends.push(elapsed);
     }
+    drop(all);
 
-    drop(frames);
-
-    #[cfg(not(target_arch = "wasm32"))]
-    if switched_to_stream {
-        let Some(first) = chains.into_iter().next() else {
-            return Some(Err(ImageError("animation has no frames".into())));
-        };
-        if ends.len() < 2 {
-            return Some(Ok(Decoded { mips: first, motion: None, intrinsic: None }));
-        }
-        let slot = StreamSlot::new(bytes, kind, max_px, icc_profile, (w, h), ends.len());
-        return Some(Ok(Decoded {
-            mips: first,
-            motion: Some(Box::new(Motion {
-                frames: Vec::new(),
-                stream: Some(slot),
-                ends,
-                plays,
-            })),
-            intrinsic: None,
-        }));
+    if chains.len() < 2 {
+        return (!chains.is_empty()).then(|| still(chains));
     }
-
-    if chains.len() < 2 { return (!chains.is_empty()).then(|| still(chains)); }
     let mut chains = chains.into_iter();
-    let Some(first) = chains.next() else {
-        return Some(Err(ImageError("animation has no frames".into())));
-    };
+    let first = chains.next()?;
     Some(Ok(Decoded {
         mips: first,
         motion: Some(Box::new(Motion {
@@ -356,6 +379,27 @@ pub(super) fn decode(
         })),
         intrinsic: None,
     }))
+}
+
+/// A streamed animation: `first` kept, frames 1.. decoded on demand.
+#[cfg(not(target_arch = "wasm32"))]
+#[expect(clippy::too_many_arguments, reason = "the parts of one decoded header, passed once")]
+fn streamed(
+    bytes: Arc<[u8]>,
+    kind: Kind,
+    max_px: Option<u32>,
+    icc_profile: Option<Vec<u8>>,
+    size: (u32, u32),
+    first: Vec<Mip>,
+    ends: Vec<f64>,
+    plays: Option<u32>,
+) -> Decoded {
+    let slot = stream::StreamSlot::new(bytes, kind, max_px, icc_profile, size, ends.len());
+    Decoded {
+        mips: first,
+        motion: Some(Box::new(Motion { frames: Vec::new(), stream: Some(slot), ends, plays })),
+        intrinsic: None,
+    }
 }
 
 /// The first frame alone, for an animation too large to hold.
@@ -371,9 +415,13 @@ fn finite(count: image::metadata::LoopCount) -> Option<u32> {
     }
 }
 
-/// Scans a GIF's block structure to collect cumulative frame end times without decompressing
-/// LZW pixel payloads. Returns `None` on malformed or truncated streams so the caller falls
-/// back to the standard decoder loop.
+fn mips_bytes(mips: &[Mip]) -> usize {
+    mips.iter().fold(0usize, |acc, m| acc.saturating_add(m.pixels.len()))
+}
+
+/// A GIF's frame end times from its block structure, without decompressing LZW payloads (the
+/// same delays [`delay_secs`] reads). `None` on a malformed or truncated stream, so the caller
+/// falls back to the decoder.
 #[cfg(not(target_arch = "wasm32"))]
 fn scan_gif_ends(bytes: &[u8]) -> Option<Vec<f64>> {
     if bytes.len() < 13 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
@@ -390,24 +438,24 @@ fn scan_gif_ends(bytes: &[u8]) -> Option<Vec<f64>> {
     let mut pending_delay_cs: u16 = 0;
     while at < bytes.len() {
         match bytes[at] {
-            // Extension block
+            // Extension block.
             0x21 => {
                 let label = *bytes.get(at + 1)?;
                 at += 2;
                 if label == 0xF9 {
-                    // Graphic Control Extension: block size 4, [packed, delay_lo, delay_hi, trans_idx], 0
-                    let sz = *bytes.get(at)? as usize;
-                    if sz >= 4 && at + 1 + sz <= bytes.len() {
+                    // Graphic Control Extension: size 4, [packed, delay_lo, delay_hi, transparent], 0.
+                    let size = *bytes.get(at)? as usize;
+                    if size >= 4 && at + 1 + size <= bytes.len() {
                         pending_delay_cs = u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]);
                     }
                 }
                 at = skip_gif_sub_blocks(bytes, at)?;
             }
-            // Image descriptor
+            // Image descriptor.
             0x2C => {
                 let lct_packed = *bytes.get(at + 9)?;
                 let lct = if lct_packed & 0x80 != 0 { 3usize << ((lct_packed & 0x07) + 1) } else { 0 };
-                // Descriptor (10) + local colour table + LZW minimum code size (1)
+                // Descriptor (10), local colour table, LZW minimum code size (1).
                 at = at.checked_add(11 + lct)?;
                 if at > bytes.len() {
                     return None;
@@ -418,7 +466,7 @@ fn scan_gif_ends(bytes: &[u8]) -> Option<Vec<f64>> {
                 ends.push(elapsed);
                 pending_delay_cs = 0;
             }
-            // Trailer
+            // Trailer.
             0x3B => break,
             _ => return None,
         }
@@ -437,451 +485,6 @@ fn skip_gif_sub_blocks(bytes: &[u8], mut at: usize) -> Option<usize> {
         at = at.checked_add(len)?;
         if at > bytes.len() {
             return None;
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn mips_bytes(mips: &[Mip]) -> usize {
-    mips.iter().fold(0usize, |acc, m| acc.saturating_add(m.pixels.len()))
-}
-
-/// Shared Send+Sync handle for one streaming animation; the actual `!Send` `image::Frames<'static>`
-/// iterator lives exclusively on the shared `rune-anim` background stepper thread.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct StreamSlot {
-    id: u64,
-    bytes: Arc<[u8]>,
-    kind: Kind,
-    max_px: Option<u32>,
-    icc_profile: Option<Vec<u8>>,
-    canvas_bytes: usize,
-    total_frames: usize,
-    state: Mutex<SlotState>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct SlotState {
-    current: Option<(usize, Arc<Vec<Mip>>)>,
-    next: Option<(usize, Arc<Vec<Mip>>)>,
-    /// Whether the worker currently holds a live decoder canvas for this slot.
-    decoder_live: bool,
-    /// Monotonic counter bumped by `trim_idle()` so in-flight worker results are discarded
-    /// cleanly instead of resurrecting buffers after eviction.
-    trim_epoch: u64,
-    /// Frame index currently being decoded by the worker, avoiding duplicate rewind requests.
-    in_flight: Option<usize>,
-    /// Pending frame index requested from the worker (coalesced latest-wins).
-    pending_target: Option<usize>,
-    /// Whether a request for this slot is currently queued on the worker.
-    queued: bool,
-    /// First frame index known to fail decoding (e.g. corrupt/truncated LZW payload); requests
-    /// at or past this frame clamp cleanly instead of spinning in a wake loop.
-    failed_from: Option<usize>,
-    /// Wake source when the requested frame lands and is needed immediately.
-    wake: Option<Weak<rune_core::live::Source>>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl StreamSlot {
-    fn new(
-        bytes: Arc<[u8]>,
-        kind: Kind,
-        max_px: Option<u32>,
-        icc_profile: Option<Vec<u8>>,
-        (w, h): (u32, u32),
-        total_frames: usize,
-    ) -> Arc<Self> {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        Arc::new(Self {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            bytes,
-            kind,
-            max_px,
-            icc_profile,
-            canvas_bytes: (w as usize).saturating_mul(h as usize).saturating_mul(4),
-            total_frames,
-            state: Mutex::new(SlotState {
-                current: None,
-                next: None,
-                decoder_live: false,
-                trim_epoch: 0,
-                in_flight: None,
-                pending_target: None,
-                queued: false,
-                failed_from: None,
-                wake: None,
-            }),
-        })
-    }
-
-    fn decoded_bytes(&self) -> usize {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let cur = state.current.as_ref().map_or(0, |(_, m)| mips_bytes(m));
-        let nxt = state.next.as_ref().map_or(0, |(_, m)| mips_bytes(m));
-        let icc = self.icc_profile.as_ref().map_or(0, Vec::len);
-        let canvas = if state.decoder_live { self.canvas_bytes } else { 0 };
-        self.bytes
-            .len()
-            .saturating_add(icc)
-            .saturating_add(cur)
-            .saturating_add(nxt)
-            .saturating_add(canvas)
-    }
-
-    fn trim_idle(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.trim_epoch = state.trim_epoch.wrapping_add(1);
-        state.current = None;
-        state.next = None;
-        state.pending_target = None;
-        state.wake = None;
-        let should_drop = state.decoder_live || state.in_flight.is_some();
-        state.decoder_live = false;
-        // Enqueue Drop while holding `slot.state` (preserving `slot.state` -> `ANIM_WORKER`
-        // lock order) so a concurrent `frame_for` cannot interleave `Decode` ahead of `Drop`.
-        if should_drop {
-            stream_worker_drop(self.id);
-        }
-    }
-
-    fn frame_for<'a>(
-        self: &Arc<Self>,
-        first: &'a [Mip],
-        i: usize,
-        total: usize,
-        source: &Arc<rune_core::live::Source>,
-    ) -> (usize, FrameMips<'a>) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let effective_total = state.failed_from.map_or(total, |limit| limit.min(total));
-        if effective_total <= 1 {
-            return (0, FrameMips::Borrowed(first));
-        }
-        let target = i.min(effective_total - 1);
-        let next_idx = if target + 1 < effective_total { target + 1 } else { 0 };
-
-        // Frame 0 always lives in Decoded::mips; prefetch frame 1 unless already held.
-        if target == 0 {
-            if next_idx > 0
-                && state.current.as_ref().is_none_or(|(idx, _)| *idx != next_idx)
-                && state.next.as_ref().is_none_or(|(idx, _)| *idx != next_idx)
-            {
-                self.schedule_locked(&mut state, next_idx, None);
-            }
-            return (0, FrameMips::Borrowed(first));
-        }
-
-        // Exact hit on current frame: return immediately and ensure next frame is prefetched.
-        if let Some((idx, mips)) = &state.current
-            && *idx == target
-        {
-            let mips = Arc::clone(mips);
-            if next_idx > 0 && state.next.as_ref().is_none_or(|(n, _)| *n != next_idx) {
-                self.schedule_locked(&mut state, next_idx, None);
-            }
-            return (target, FrameMips::Owned(mips));
-        }
-
-        // Exact hit on prefetched next frame: promote to current in 0 ms and prefetch next_idx.
-        if let Some((_, mips)) = state.next.take_if(|(idx, _)| *idx == target) {
-            state.current = Some((target, Arc::clone(&mips)));
-            if next_idx > 0 {
-                self.schedule_locked(&mut state, next_idx, None);
-            }
-            return (target, FrameMips::Owned(mips));
-        }
-
-        // Miss (jump, wrap, or worker still finishing): request `target` with wakeup and show
-        // the latest available frame without flickering blank.
-        self.schedule_locked(&mut state, target, Some(Arc::downgrade(source)));
-        if let Some((idx, mips)) = &state.current {
-            (*idx, FrameMips::Owned(Arc::clone(mips)))
-        } else {
-            (0, FrameMips::Borrowed(first))
-        }
-    }
-
-    fn schedule_locked(
-        self: &Arc<Self>,
-        state: &mut SlotState,
-        target: usize,
-        wake: Option<Weak<rune_core::live::Source>>,
-    ) {
-        if target == 0 || target >= self.total_frames {
-            return;
-        }
-        if state.failed_from.is_some_and(|limit| target >= limit) {
-            return;
-        }
-        if wake.is_some() {
-            state.wake = wake;
-        }
-        // If the worker is already decoding this exact frame, wait for it instead of queuing a
-        // duplicate request that would rewind the decoder from frame 0.
-        if state.in_flight == Some(target) {
-            return;
-        }
-        state.pending_target = Some(target);
-        if !state.queued {
-            state.queued = true;
-            if !stream_worker_push(AnimCmd::Decode(Arc::downgrade(self))) {
-                state.queued = false;
-                state.pending_target = None;
-            }
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for StreamSlot {
-    fn drop(&mut self) {
-        stream_worker_drop(self.id);
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-enum AnimCmd {
-    Decode(Weak<StreamSlot>),
-    Drop(u64),
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct WorkerQueue {
-    cmds: VecDeque<AnimCmd>,
-    running: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-static ANIM_WORKER: (Mutex<WorkerQueue>, Condvar) = (
-    Mutex::new(WorkerQueue { cmds: VecDeque::new(), running: false }),
-    Condvar::new(),
-);
-
-/// Pushes `cmd` to the shared animation worker, spawning it lazily if stopped. Returns `false`
-/// if the worker could not be started.
-#[cfg(not(target_arch = "wasm32"))]
-fn stream_worker_push(cmd: AnimCmd) -> bool {
-    let (lock, cv) = &ANIM_WORKER;
-    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-    q.cmds.push_back(cmd);
-    if !q.running {
-        q.running = true;
-        drop(q);
-        if rune_core::task::spawn("rune-anim", anim_worker_loop).is_err() {
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            q.running = false;
-            q.cmds.clear();
-            return false;
-        }
-        return true;
-    }
-    cv.notify_one();
-    true
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn stream_worker_drop(id: u64) {
-    let (lock, cv) = &ANIM_WORKER;
-    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if !q.running {
-        return;
-    }
-    q.cmds.push_back(AnimCmd::Drop(id));
-    cv.notify_one();
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct LiveStream {
-    frames: image::Frames<'static>,
-    /// Index of the next frame that `frames.next()` will yield (0 right after opening).
-    next_pos: usize,
-    transform: Option<icc::Transform>,
-    last_used: rune_core::time::Instant,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn open_live_stream(slot: &StreamSlot) -> Option<LiveStream> {
-    let cursor = Cursor::new(Arc::clone(&slot.bytes));
-    let limits = decoder_limits();
-    let frames = match slot.kind {
-        Kind::Gif => {
-            let mut decoder = image::codecs::gif::GifDecoder::new(cursor).ok()?;
-            decoder.set_limits(limits).ok()?;
-            decoder.into_frames()
-        }
-        Kind::WebP => {
-            let mut decoder = image::codecs::webp::WebPDecoder::new(cursor).ok()?;
-            decoder.set_limits(limits).ok()?;
-            decoder.set_background_color(image::Rgba([0, 0, 0, 0])).ok()?;
-            decoder.into_frames()
-        }
-        Kind::Png => image::codecs::png::PngDecoder::with_limits(cursor, limits)
-            .ok()?
-            .apng()
-            .ok()?
-            .into_frames(),
-    };
-    let transform = slot.icc_profile.as_deref().and_then(icc::Transform::to_srgb);
-    Some(LiveStream {
-        frames,
-        next_pos: 0,
-        transform,
-        last_used: rune_core::time::now(),
-    })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn step_live_stream(slot: &StreamSlot, live: &mut LiveStream, target: usize) -> Option<Vec<Mip>> {
-    if target < live.next_pos {
-        *live = open_live_stream(slot)?;
-    }
-    while live.next_pos < target {
-        match live.frames.next() {
-            Some(Ok(_)) => live.next_pos += 1,
-            _ => return None,
-        }
-    }
-    let frame = live.frames.next()?.ok()?;
-    live.next_pos += 1;
-    live.last_used = rune_core::time::now();
-    process_frame(frame, live.transform.as_ref(), slot.max_px).ok()
-}
-
-/// Idle timeout before the animation stepper drops untouched decoders and exits cleanly.
-#[cfg(not(target_arch = "wasm32"))]
-const WORKER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
-#[cfg(not(target_arch = "wasm32"))]
-fn sweep_stale_streams(
-    live: &mut HashMap<u64, LiveStream>,
-    slots: &mut HashMap<u64, Weak<StreamSlot>>,
-    now: rune_core::time::Instant,
-) {
-    live.retain(|id, stream| {
-        let keep = now.saturating_duration_since(stream.last_used) < WORKER_IDLE_TIMEOUT;
-        if !keep {
-            if let Some(slot) = slots.remove(id).and_then(|w| w.upgrade()) {
-                slot.state.lock().unwrap_or_else(|e| e.into_inner()).decoder_live = false;
-            }
-        }
-        keep
-    });
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn anim_worker_loop() {
-    let (lock, cv) = &ANIM_WORKER;
-    let mut live: HashMap<u64, LiveStream> = HashMap::new();
-    let mut slots: HashMap<u64, Weak<StreamSlot>> = HashMap::new();
-    let mut last_sweep = rune_core::time::now();
-
-    loop {
-        let cmd = {
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(cmd) = q.cmds.pop_front() {
-                    break Some(cmd);
-                }
-                if live.is_empty() {
-                    q.running = false;
-                    return;
-                }
-                let (guard, timeout) = cv
-                    .wait_timeout(q, WORKER_IDLE_TIMEOUT)
-                    .unwrap_or_else(|e| e.into_inner());
-                q = guard;
-                if timeout.timed_out() && q.cmds.is_empty() {
-                    break None;
-                }
-            }
-        };
-
-        let now = rune_core::time::now();
-        if cmd.is_none() || now.saturating_duration_since(last_sweep) >= WORKER_IDLE_TIMEOUT {
-            sweep_stale_streams(&mut live, &mut slots, now);
-            last_sweep = now;
-        }
-        let Some(cmd) = cmd else { continue };
-
-        match cmd {
-            AnimCmd::Drop(id) => {
-                live.remove(&id);
-                slots.remove(&id);
-            }
-            AnimCmd::Decode(weak) => {
-                let Some(slot) = weak.upgrade() else { continue };
-                let (target, epoch) = {
-                    let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.queued = false;
-                    let Some(target) = state.pending_target.take() else {
-                        continue;
-                    };
-                    // Skip if frame is already held in current or next.
-                    let already_have = state.current.as_ref().is_some_and(|(idx, _)| *idx == target)
-                        || state.next.as_ref().is_some_and(|(idx, _)| *idx == target);
-                    if already_have {
-                        continue;
-                    }
-                    state.in_flight = Some(target);
-                    (target, state.trim_epoch)
-                };
-
-                let decoded = match live.entry(slot.id) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        step_live_stream(&slot, entry.get_mut(), target).map(Arc::new)
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        if let Some(opened) = open_live_stream(&slot) {
-                            slots.insert(slot.id, Arc::downgrade(&slot));
-                            let stream = entry.insert(opened);
-                            step_live_stream(&slot, stream, target).map(Arc::new)
-                        } else {
-                            None
-                        }
-                    }
-                };
-
-                let mut trimmed = false;
-                let wake = {
-                    let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.in_flight = None;
-                    if state.trim_epoch != epoch {
-                        // `trim_idle()` ran while decoding: discard result and drop decoder.
-                        trimmed = true;
-                        state.decoder_live = false;
-                        state.wake = None;
-                        None
-                    } else if let Some(mips) = decoded {
-                        state.decoder_live = true;
-                        state.next = Some((target, mips));
-                        if state.pending_target.is_some() && !state.queued {
-                            state.queued = true;
-                            if !stream_worker_push(AnimCmd::Decode(Arc::downgrade(&slot))) {
-                                state.queued = false;
-                            }
-                        }
-                        state.wake.take()
-                    } else {
-                        // Frame failed to decode (corrupt/truncated payload): record the limit
-                        // and do not notify `wake` so the UI never enters a tight redraw loop.
-                        state.failed_from = Some(
-                            state
-                                .failed_from
-                                .map_or(target, |prev| prev.min(target)),
-                        );
-                        state.decoder_live = live.contains_key(&slot.id);
-                        state.wake = None;
-                        None
-                    }
-                };
-                if trimmed {
-                    live.remove(&slot.id);
-                    slots.remove(&slot.id);
-                }
-                if let Some(source) = wake.and_then(|w| w.upgrade()) {
-                    source.notify();
-                }
-            }
         }
     }
 }
