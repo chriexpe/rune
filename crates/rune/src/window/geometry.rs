@@ -1,5 +1,6 @@
-//! `App::on_window_geometry`: the native window's applied content size, scale and whether it
-//! is on an output, reported when the window is created and again at idle when they change.
+//! `App::on_window_geometry`: the native window's applied content size, scale, whether it is on
+//! an output and whether it is maximized or full screen, reported when the window is created and
+//! again at idle when any of them changes.
 //!
 //! Resize and scale events don't cover every change: a Wayland window entering its first
 //! output at scale 1 gets neither, yet it went from no output to one. Sampling at idle catches
@@ -27,6 +28,11 @@ pub struct WindowGeometry {
     /// Whether the window is on an output (monitor). A Wayland window has none until the
     /// compositor maps it onto one.
     pub has_output: bool,
+    /// Whether the window system has the window maximized, sampled with the size so an app that
+    /// keeps its restored size can tell a maximized size from its own.
+    pub maximized: bool,
+    /// Whether the window is full screen; its size is then the display's.
+    pub full_screen: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,6 +44,8 @@ impl WindowGeometry {
             physical_size: (size.width, size.height),
             scale_factor: window.scale_factor(),
             has_output: window.current_monitor().is_some(),
+            maximized: window.is_maximized(),
+            full_screen: window.fullscreen().is_some(),
         }
     }
 }
@@ -47,8 +55,8 @@ impl WindowGeometry {
 pub(crate) type OnWindowGeometry<S> = fn(&mut S, WindowGeometry, &mut Tx) -> bool;
 
 impl<S: 'static> crate::App<S> {
-    /// Hear the native window's applied content size, scale and output presence. Runs when
-    /// each native window is created (again after a Wayland close or a GPU release), before
+    /// Hear the native window's applied content size, scale, output presence and maximized and
+    /// full-screen state. Runs when each native window is created (again after a Wayland close or a GPU release), before
     /// its first focus and frame, then at idle whenever one of them changed, including a
     /// window entering an output at scale 1 without a resize. A sample equal to the last runs
     /// nothing and asks for no frame. Return whether state the view reads changed.

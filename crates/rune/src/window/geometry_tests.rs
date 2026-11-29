@@ -1,7 +1,21 @@
 use super::*;
 
 fn sample(physical_size: (u32, u32), scale_factor: f64, has_output: bool) -> WindowGeometry {
-    WindowGeometry { physical_size, scale_factor, has_output }
+    WindowGeometry { physical_size, scale_factor, has_output, maximized: false, full_screen: false }
+}
+
+/// Maximizing or going full screen without a size change (a configure that keeps the size) is
+/// still reported, so the hook never pairs a size with a stale state.
+#[test]
+fn a_state_change_alone_is_reported() {
+    let mut watch = GeometryWatch::default();
+    let restored = sample((600, 400), 1.0, true);
+    assert_eq!(watch.observe(restored, true), Some(restored));
+    let maximized = WindowGeometry { maximized: true, ..restored };
+    assert_eq!(watch.observe(maximized, false), Some(maximized));
+    let full = WindowGeometry { full_screen: true, ..maximized };
+    assert_eq!(watch.observe(full, false), Some(full));
+    assert_eq!(watch.observe(full, false), None);
 }
 
 #[test]
