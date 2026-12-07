@@ -52,3 +52,22 @@ fn first_window_creation_failure_finishes_a_normal_host_only() {
     assert!(!reopened.fail_create(false, true), "a window that already showed stays alive when reopening fails");
     assert_eq!(reopened, Life::Hidden { at: 1 });
 }
+
+#[test]
+fn a_reveal_waits_for_a_suspended_wayland_toplevel_to_resume() {
+    let mut life = Life::Unopened;
+    assert!(life.reveal(true, true));
+    life.cover(Cover::System, true);
+    for _ in 0..2 {
+        assert!(!life.reveal(true, true));
+        assert!(life.covered());
+    }
+    assert!(life.cover(Cover::System, false));
+    assert!(life.uncovered());
+    life.cover(Cover::System, true);
+    life.hide(|| 1);
+    assert!(life.reveal(true, true), "a new Wayland toplevel starts drawable");
+
+    life.cover(Cover::System, true);
+    assert!(life.reveal(true, false), "other backends retain their native reveal semantics");
+}

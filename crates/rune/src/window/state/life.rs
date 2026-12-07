@@ -32,7 +32,7 @@ impl Life {
     pub(crate) fn covered(self) -> bool { matches!(self, Life::Shown { sight: Sight::Covered(_) }) }
 
     /// Shown, and `cover` says none of it shows.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn covered_by(self, cover: Cover) -> bool { matches!(self, Life::Shown { sight } if sight.has(cover)) }
 
     pub(crate) fn finished(self) -> bool { self == Life::Finished }
@@ -50,6 +50,14 @@ impl Life {
         if self.finished() { return false; }
         *self = Life::Shown { sight: Sight::Seen };
         true
+    }
+
+    /// Returns whether a reveal should publish the window as live. Asking to show an existing
+    /// Wayland toplevel does not confirm that the compositor resumed it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reveal(&mut self, live: bool, wayland: bool) -> bool {
+        if wayland && self.covered_by(Cover::System) { return false; }
+        self.show() && live
     }
 
     /// Leaves the screen; a window that wasn't shown keeps its state and stamp.

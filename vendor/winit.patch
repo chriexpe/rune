@@ -2650,3 +2650,118 @@ index d37580a1d..91583669e 100644
      }
  
      #[inline]
+diff --git a/src/event.rs b/src/event.rs
+index 4e01420af..db55eb3a8 100644
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -418,7 +418,9 @@ pub enum WindowEvent {
+     /// ### Others
+     ///
+     /// - **Web:** Doesn't take into account CSS [`border`], [`padding`], or [`transform`].
+-    /// - **Android / Wayland / Windows / Orbital:** Unsupported.
++    /// - **Wayland:** Follows the compositor's suspended state on xdg-shell version 6 or later.
++    ///   Compositors that do not report suspension do not produce this event.
++    /// - **Android / Windows / Orbital:** Unsupported.
+     ///
+     /// [`border`]: https://developer.mozilla.org/en-US/docs/Web/CSS/border
+     /// [`padding`]: https://developer.mozilla.org/en-US/docs/Web/CSS/padding
+diff --git a/src/platform_impl/linux/wayland/occlusion_tests.rs b/src/platform_impl/linux/wayland/occlusion_tests.rs
+new file mode 100644
+index 000000000..9af8823e8
+--- /dev/null
++++ b/src/platform_impl/linux/wayland/occlusion_tests.rs
+@@ -0,0 +1,29 @@
++use super::{occlusion_change, WindowEvent, XdgWindowState as State};
++
++#[test]
++fn configure_reports_only_suspension_edges() {
++    // Include ordinary focus and size changes, repeated suspended configures, and
++    // restoration without focus. Each configure sees the previous configure for this window.
++    let states = [
++        State::ACTIVATED,
++        State::empty(),
++        State::MAXIMIZED,
++        State::SUSPENDED | State::MAXIMIZED,
++        State::SUSPENDED,
++        State::empty(),
++        State::ACTIVATED,
++    ];
++    let mut previous = None;
++    let mut events = Vec::new();
++    for current in states {
++        events.extend(occlusion_change(previous, current));
++        previous = Some(current);
++    }
++    assert_eq!(events, [WindowEvent::Occluded(true), WindowEvent::Occluded(false)]);
++}
++
++#[test]
++fn a_new_toplevel_can_start_suspended() {
++    assert_eq!(occlusion_change(None, State::SUSPENDED), Some(WindowEvent::Occluded(true)));
++    assert_eq!(occlusion_change(None, State::empty()), None);
++}
+diff --git a/src/platform_impl/linux/wayland/state.rs b/src/platform_impl/linux/wayland/state.rs
+index 942b78512..57c513031 100644
+--- a/src/platform_impl/linux/wayland/state.rs
++++ b/src/platform_impl/linux/wayland/state.rs
+@@ -10,6 +10,7 @@ use sctk::reexports::client::globals::GlobalList;
+ use sctk::reexports::client::protocol::wl_output::WlOutput;
+ use sctk::reexports::client::protocol::wl_surface::WlSurface;
+ use sctk::reexports::client::{Connection, Proxy, QueueHandle};
++use sctk::reexports::csd_frame::WindowState as XdgWindowState;
+
+ use sctk::compositor::{CompositorHandler, CompositorState};
+ use sctk::output::{OutputHandler, OutputState};
+@@ -23,6 +24,7 @@ use sctk::shm::slot::SlotPool;
+ use sctk::shm::{Shm, ShmHandler};
+ use sctk::subcompositor::SubcompositorState;
+
++use crate::event::WindowEvent;
+ use crate::platform_impl::wayland::event_loop::sink::EventSink;
+ use crate::platform_impl::wayland::output::MonitorHandle;
+ use crate::platform_impl::wayland::seat::{
+@@ -282,6 +284,20 @@ impl ShmHandler for WinitState {
+     }
+ }
+
++// Windows start drawable. Only a compositor-reported suspension edge changes that state.
++fn occlusion_change(
++    previous: Option<XdgWindowState>,
++    current: XdgWindowState,
++) -> Option<WindowEvent> {
++    let was_suspended = previous.is_some_and(|state| state.contains(XdgWindowState::SUSPENDED));
++    let suspended = current.contains(XdgWindowState::SUSPENDED);
++    (was_suspended != suspended).then_some(WindowEvent::Occluded(suspended))
++}
++
++#[cfg(test)]
++#[path = "occlusion_tests.rs"]
++mod occlusion_tests;
++
+ impl WindowHandler for WinitState {
+     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
+         let window_id = super::make_wid(window.wl_surface());
+@@ -308,14 +324,15 @@ impl WindowHandler for WinitState {
+         };
+
+         // Populate the configure to the window.
+-        self.window_compositor_updates[pos].resized |= self
+-            .windows
+-            .get_mut()
+-            .get_mut(&window_id)
+-            .expect("got configure for dead window.")
+-            .lock()
+-            .unwrap()
+-            .configure(configure, &self.shm, &self.subcompositor_state);
++        {
++            let mut state = self.windows.get_mut()[&window_id].lock().unwrap();
++            let previous = state.last_configure.as_ref().map(|configure| configure.state);
++            if let Some(event) = occlusion_change(previous, configure.state) {
++                self.events_sink.push_window_event(event, window_id);
++            }
++            self.window_compositor_updates[pos].resized |=
++                state.configure(configure, &self.shm, &self.subcompositor_state);
++        }
+
+         // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
+         // users, since it can break a lot of things, thus it'll ask users to redraw instead.
