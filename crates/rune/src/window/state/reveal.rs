@@ -46,7 +46,7 @@ pub(in crate::window) enum RevealEffect {
     /// Paints the settled state of what moved while the window was away in its first frame
     /// (guarantee 8), unless `Build` already did.
     Settle,
-    /// It's on screen and uncovered; `live` unless it stays minimised (`Runtime::set_live_visible`).
+    /// Publishes the requested live state. A suspended Wayland window still waits for a resume.
     Shown { live: bool },
     /// The frame a resting wake asked for won't stand for its poll.
     CancelTimerFrame,

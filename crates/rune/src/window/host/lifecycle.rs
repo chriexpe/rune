@@ -452,8 +452,7 @@ impl Host {
                     self.idle = true;
                 }
                 RevealEffect::Shown { live } => {
-                    self.life.show();
-                    self.app.set_live_visible(live);
+                    self.app.set_live_visible(self.life.reveal(live, self.wayland));
                 }
                 RevealEffect::CancelTimerFrame => self.app.rt_mut().cancel_timer_frame(),
                 RevealEffect::Number => if let Some(w) = &self.win {

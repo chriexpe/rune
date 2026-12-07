@@ -1,0 +1,1 @@
+- Wayland windows report visibility changes when the compositor suspends or resumes their xdg-shell toplevel, including minimize and restore on supporting compositors.
